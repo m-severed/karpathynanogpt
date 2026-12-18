@@ -1,0 +1,172 @@
+from typing import Any
+import urllib.request
+from pathlib import Path
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
+# hparams
+
+block_size = 8 # chunk of data fed into the transformer at once
+batch_size = 32 # how many independent sequences will we process in parallel?
+learning_rate = 1e-3
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+
+max_iters = 3000
+eval_interval = 300
+eval_iters = 200
+
+
+
+
+
+torch.manual_seed(1337)
+
+url = 'https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt'
+p = Path(__file__).with_name('input.txt')
+
+if not p.is_file():
+    urllib.request.urlretrieve(url, p)
+
+text = p.read_text(encoding='utf-8')
+
+
+
+# print("length of dataset in characters: ", len(text))
+
+# let's look at the first 1000 characters
+# print(text[:1000])
+
+# here are all the unique characters that occur in this text
+chars = sorted(list(set(text)))
+vocab_size = len(chars)
+# print(''.join(chars))
+# print(vocab_size)
+
+# create a mapping from char to int and int to char
+stoi = { ch:i for i,ch in enumerate(chars) }
+itos = { i:ch for i,ch in enumerate(chars) }
+encode = lambda s: [stoi[c] for c in s] # encoder: take a string, output a list of integers
+decode = lambda l: ''.join([itos[i] for i in l]) # decoder: take a list of integers, output a string
+
+# print(encode("hiii there"))
+# print(decode(encode("hiii there")))
+
+data = torch.tensor(encode(text), dtype=torch.long) # encoding the entire text from input.txt
+# print(data.shape, data.dtype)
+# print(data[:1000])
+
+split_boundary = int(0.9 * len(text))
+train_data = data[:split_boundary]
+val_data = data[split_boundary:]
+
+
+
+x = train_data[:block_size] # inputs to the transformer
+y = train_data[1:block_size+1] # the next block_size characters because y contains the labels for each of the chars in x
+for t in range(block_size):
+    context = x[:t+1] # context is all the characters up to the current point
+    target = y[t] # target/label is always the next char
+#     print(f"when input is {context} the target: {target}")
+# print(f"compare that with {train_data[:block_size+1]}")
+
+def get_batch(split: str) -> tuple[torch.Tensor, torch.Tensor]:
+    data = train_data if split == 'train' else val_data
+    # cut out chunks (blocks) of length = block_size starting at random positions. 
+    # each chunk becomes one row of the batch which is why this is also batch_size long
+    ix = torch.randint(len(data) - block_size, (batch_size, ))
+    # x is the context. get chunks (blocks) at each i and torch.stack (concatenate) them together
+    x = torch.stack([data[i:i+block_size] for i in ix])
+    # y holds the character that comes next
+    y = torch.stack([data[i+1:i+block_size+1] for i in ix])
+    x, y = x.to(device), y.to(device)
+    return x,y
+
+xb, yb = get_batch('train')
+
+# print('inputs:')
+# print(xb.shape) # (batch_size, block_size) = (4,8)
+# print(xb)
+# print('targets:')
+# print(yb.shape) # (batch_size, block_size) = (4,8)
+# print(yb)
+
+# (batch_size, block_size): one row per block, and there's batch_size many rows
+# all together they form one batch
+
+class BigramLanguageModel(nn.Module):
+
+    def __init__(self, vocab_size):
+        super().__init__()
+        # each token directly reads off the logits for the next token from a lookup table
+        # it's just a lookup table. nn.Embedding(65, 65) creates a 65x65 matrix
+        # so row 24, say "h", holds 65 numbers each describing how likely it is for that character to come after "h"
+        # the raw scores are called logits, softmax turns them into probabilities later 
+        self.token_embedding_table = nn.Embedding(vocab_size, vocab_size)
+
+    def forward(self, idx, targets=None):
+        # idx and targets are both (Batch,Time) tensor of integers
+        logits = self.token_embedding_table(idx) # (Batch,Time,Channel)
+
+        if targets is None:
+            loss = None
+        else:
+            # have to reshape logits and targets into what pytorch expects for cross_entropy
+            B, T, C = logits.shape
+            # pytorch expects (minibatch,C)
+            logits = logits.view(B*T, C)
+            targets = targets.view(B*T)
+
+            loss = F.cross_entropy(logits, targets)
+
+        return logits, loss
+
+    # generate new text, one character at a time
+    # to get 100 characters, you predict one, append it and predict again with the 
+    # longer sequence, 100 times for loop does exactly that
+    def generate(self, idx, max_new_tokens):
+        # idx is (B,T) array of indices in the current context (text so far)
+        # T is time, T = 0 is the initial starting context. during the loop T->T+1->T+2
+        for _ in range(max_new_tokens):
+            # get the predictions
+            # meaning: one row of 65 scores for every position in idx
+            # logits shape: (1, 1, 65)
+            logits, loss = self(idx) # same as doing m(idx) from outside the class. it runs forward()
+            # focus only on the last time step
+            logits = logits[:, -1, :] # becomes (B,C)
+            # apply softmax to get probabilities
+            probs = F.softmax(logits, dim=-1) # (B,C)
+            # sample from the distribution created by the softmax
+            # sample meaning: select 1 sample from probs based on their individual probabilities
+            idx_next = torch.multinomial(probs, num_samples=1) # (B,1)
+            # idx is now the prompt plus all the generated tokens
+            idx = torch.cat((idx, idx_next), dim=1) # (B, T+1)
+
+        return idx
+
+
+
+model = BigramLanguageModel(vocab_size)
+m = model.to(device)
+logits, loss = m(xb, yb)
+# print(logits.shape) # prints (4,8,65). for each of the 32 positions in the batch, you get a guess 
+# at each character (the 65 scores)
+# print(loss)
+idx = torch.zeros((1,1), dtype=torch.long)
+# print(decode(m.generate(idx, max_new_tokens=100)[0].tolist()))
+
+optimizer = torch.optim.AdamW(m.parameters(), lr=learning_rate)
+
+for iter in range(max_iters):
+    xb, yb = get_batch('train')
+
+    logits, loss = m(xb, yb)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+
+
+# print(loss.item())
+
+context = torch.zeros((1,1), dtype=torch.long, device=device)
+# print(decode(m.generate(idx, max_new_tokens=100)[0].tolist()))
