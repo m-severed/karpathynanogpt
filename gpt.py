@@ -15,6 +15,7 @@ device = 'cuda' if torch.cuda.is_available() else 'cpu'
 max_iters = 3000
 eval_interval = 300
 eval_iters = 200
+n_embd = 32
 
 
 
@@ -96,17 +97,30 @@ xb, yb = get_batch('train')
 
 class BigramLanguageModel(nn.Module):
 
-    def __init__(self, vocab_size):
+    def __init__(self):
         super().__init__()
         # each token directly reads off the logits for the next token from a lookup table
         # it's just a lookup table. nn.Embedding(65, 65) creates a 65x65 matrix
         # so row 24, say "h", holds 65 numbers each describing how likely it is for that character to come after "h"
-        # the raw scores are called logits, softmax turns them into probabilities later 
-        self.token_embedding_table = nn.Embedding(vocab_size, vocab_size)
+        # the raw scores are called logits, softmax turns them into probabilities later
+        # ignore everything above, n_embd was introduced so row 24 no longer means "scores for what follow h"
+        # It's not just a learned description of "h" as 32 (n_embd) numbers. Training decides what those numbers encode
+        self.token_embedding_table = nn.Embedding(vocab_size, n_embd)
+        # the average of "dog, bites, man" is the same as the average of "man, bites, dog". 
+        # Fix: give each position its own learned vector too. the table below has
+        # block_size (8) rows, one for position 0, one for position 1, etc. 
+        self.position_embedding_table = nn.Embedding(block_size, n_embd)
+        # the model needs a way to get from 32 (n_embd) numbers back to 65 scores. 
+        # nn.Linear does x @ W + b with W mapping 32 -> 65. 
+        self.lm_head = nn.Linear(n_embd, vocab_size)
 
     def forward(self, idx, targets=None):
+        B, T = idx.shape
         # idx and targets are both (Batch,Time) tensor of integers
-        logits = self.token_embedding_table(idx) # (Batch,Time,Channel)
+        tok_emb = self.token_embedding_table(idx) # (Batch,Time,Channel)
+        pos_emb = self.position_embedding_table(torch.arange(T, device=device)) # (T, C)
+        x = tok_emb + pos_emb # (B, T, C)
+        logits = self.lm_head(x) # (B, T, vocab_size)
 
         if targets is None:
             loss = None
@@ -146,7 +160,7 @@ class BigramLanguageModel(nn.Module):
 
 
 
-model = BigramLanguageModel(vocab_size)
+model = BigramLanguageModel()
 m = model.to(device)
 logits, loss = m(xb, yb)
 # print(logits.shape) # prints (4,8,65). for each of the 32 positions in the batch, you get a guess 
@@ -170,3 +184,7 @@ for iter in range(max_iters):
 
 context = torch.zeros((1,1), dtype=torch.long, device=device)
 # print(decode(m.generate(idx, max_new_tokens=100)[0].tolist()))
+
+B,T,C = 4,8,2
+sdfsdf = 1
+asdfasdf = 1
