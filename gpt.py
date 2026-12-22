@@ -15,7 +15,8 @@ device = 'cuda' if torch.cuda.is_available() else 'cpu'
 max_iters = 3000
 eval_interval = 300
 eval_iters = 200
-n_embd = 32
+n_embd = 32 # how many numbers describe a token in a model (also d_model)
+head_size = 16
 
 
 
@@ -95,6 +96,34 @@ xb, yb = get_batch('train')
 # (batch_size, block_size): one row per block, and there's batch_size many rows
 # all together they form one batch
 
+class Head(nn.Module):
+    """ one head of self-attention"""
+
+    def __init__(self, head_size):
+        super().__init__()
+        self.key = nn.Linear(n_embd, head_size, bias=False)
+        self.query = nn.Linear(n_embd, head_size, bias=False)
+        self.value = nn.Linear(n_embd, head_size, bias=False)
+        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)))
+
+
+    def forward(self, x):
+        B, T, C = x.shape
+        k = self.key(x)
+        q = self.query(x)
+
+        # compute attention scores
+        wei = q @ k.transpose(-2, -1) * C**-0.5 # (B, T, C) @ (B, C, T) -> (B, T, T)
+        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf')) # (B, T, T)
+        wei = F.softmax(wei, dim=-1) # (B, T, T)
+
+        # perform the weighted aggregation of the values
+        v = self.value(x) # (B, T, C)
+        out = wei @ v # (B, T, T) @ (B, T, C) -> (B, T, C)
+        return out
+
+    
+
 class BigramLanguageModel(nn.Module):
 
     def __init__(self):
@@ -110,6 +139,7 @@ class BigramLanguageModel(nn.Module):
         # Fix: give each position its own learned vector too. the table below has
         # block_size (8) rows, one for position 0, one for position 1, etc. 
         self.position_embedding_table = nn.Embedding(block_size, n_embd)
+        self.sa_head = Head(n_embd) # self attention head
         # the model needs a way to get from 32 (n_embd) numbers back to 65 scores. 
         # nn.Linear does x @ W + b with W mapping 32 -> 65. 
         self.lm_head = nn.Linear(n_embd, vocab_size)
@@ -120,6 +150,7 @@ class BigramLanguageModel(nn.Module):
         tok_emb = self.token_embedding_table(idx) # (Batch,Time,Channel)
         pos_emb = self.position_embedding_table(torch.arange(T, device=device)) # (T, C)
         x = tok_emb + pos_emb # (B, T, C)
+        x = self.sa_head(x) # apply one head of self-attention. (B,T,C)
         logits = self.lm_head(x) # (B, T, vocab_size)
 
         if targets is None:
@@ -142,10 +173,13 @@ class BigramLanguageModel(nn.Module):
         # idx is (B,T) array of indices in the current context (text so far)
         # T is time, T = 0 is the initial starting context. during the loop T->T+1->T+2
         for _ in range(max_new_tokens):
+
+            idx_cond = idx[:, -block_size:]
+
             # get the predictions
             # meaning: one row of 65 scores for every position in idx
             # logits shape: (1, 1, 65)
-            logits, loss = self(idx) # same as doing m(idx) from outside the class. it runs forward()
+            logits, loss = self(idx_cond) # same as doing m(idx) from outside the class. it runs forward()
             # focus only on the last time step
             logits = logits[:, -1, :] # becomes (B,C)
             # apply softmax to get probabilities
@@ -183,7 +217,7 @@ for iter in range(max_iters):
 # print(loss.item())
 
 context = torch.zeros((1,1), dtype=torch.long, device=device)
-# print(decode(m.generate(idx, max_new_tokens=100)[0].tolist()))
+# print(decode(m.generate(context, max_new_tokens=100)[0].tolist()))
 
 B,T,C = 4,8,2
 sdfsdf = 1
