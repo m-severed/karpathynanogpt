@@ -7,17 +7,19 @@ from torch.nn import functional as F
 
 # hparams
 
-block_size = 8 # chunk of data fed into the transformer at once
-batch_size = 32 # how many independent sequences will we process in parallel?
-learning_rate = 1e-3
+block_size = 256 # chunk of data fed into the transformer at once, context of 256 previous characters. used to predict the 257th char
+batch_size = 64 # how many independent sequences will we process in parallel?
+learning_rate = 3e-4
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-max_iters = 3000
-eval_interval = 300
-eval_iters = 200
-n_embd = 32 # how many numbers describe a token in a model (also d_model)
-head_size = 16
-
+max_iters = 5000 # total number of training steps (one batch + one optimizer update each)
+eval_interval = 500 # every 500 steps, pause training and measure train/val loss
+eval_iters = 200 # when measuring, average the loss over 200 batches for a stable estimate
+n_embd = 384 # how many numbers describe a token in a model (also d_model)
+# head_size = 16 # length of q,k,v vectors in one attention head
+n_head = 6
+n_layer = 6
+dropout = 0.2
 
 
 
@@ -86,6 +88,20 @@ def get_batch(split: str) -> tuple[torch.Tensor, torch.Tensor]:
 
 xb, yb = get_batch('train')
 
+@torch.no_grad()
+def estimate_loss():
+    out = {}
+    model.eval()
+    for split in ['train', 'val']:
+        losses = torch.zeros(eval_iters)
+        for k in range(eval_iters):
+            X, Y = get_batch(split)
+            logits, loss = model(X, Y)
+            losses[k] = loss.item()
+        out[split] = losses.mean()
+    model.train()
+    return out
+
 # print('inputs:')
 # print(xb.shape) # (batch_size, block_size) = (4,8)
 # print(xb)
@@ -96,6 +112,8 @@ xb, yb = get_batch('train')
 # (batch_size, block_size): one row per block, and there's batch_size many rows
 # all together they form one batch
 
+# compares query with keys that tells us how tokens relate
+# one head does this for every token at the same time. 
 class Head(nn.Module):
     """ one head of self-attention"""
 
@@ -105,6 +123,8 @@ class Head(nn.Module):
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
         self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)))
+
+        self.dropout = nn.Dropout(dropout)
 
 
     def forward(self, x):
@@ -117,12 +137,65 @@ class Head(nn.Module):
         wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf')) # (B, T, T)
         wei = F.softmax(wei, dim=-1) # (B, T, T)
 
+        wei = self.dropout(wei)
+
         # perform the weighted aggregation of the values
         v = self.value(x) # (B, T, C)
         out = wei @ v # (B, T, T) @ (B, T, C) -> (B, T, C)
         return out
 
-    
+# multi-head means several separate heads running in parallel, each iwth its own k,q,v layers
+# why? -> one head produces one set of attention weights per token. That means it can only follow
+# one kind of relationship at a time. With 4 heads, each can learn to look for something different:
+# one for the previous character, one for hte start of the current word, one for vowels and so on. 
+class MultiHeadAttention(nn.Module):
+    """ multiple heads of self-attention in parallel"""
+
+    def __init__(self, num_heads, head_size):
+        super().__init__()
+        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
+        self.proj = nn.Linear(num_heads * head_size, n_embd)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        out = torch.cat([h(x) for h in self.heads], dim=-1)
+        out = self.dropout(self.proj(out))
+        return out
+
+
+class FeedForward(nn.Module):
+    """ a simple linear layer followed by a non-linearity"""
+
+    def __init__(self, n_embd):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_embd, 4 * n_embd),
+            nn.ReLU(),
+            nn.Linear(4 * n_embd, n_embd),
+            nn.Dropout(dropout)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+# corresponds to figure 1 in "attention is all you need", but without cross-attention
+# i.e. only the right side
+class Block(nn.Module):
+    """ Transformer block: communication (attention) followed by computation (FeedForward)"""
+    def __init__(self, n_embd, n_head):
+
+        super().__init__()
+        head_size = n_embd // n_head
+        self.sa = MultiHeadAttention(n_head, head_size)
+        self.ffwd = FeedForward(n_embd)
+        self.ln1 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
+
+    def forward(self, x):
+        x = self.sa(self.ln1(x))
+        x = self.ffwd(self.ln2(x))
+        return x
 
 class BigramLanguageModel(nn.Module):
 
@@ -139,7 +212,9 @@ class BigramLanguageModel(nn.Module):
         # Fix: give each position its own learned vector too. the table below has
         # block_size (8) rows, one for position 0, one for position 1, etc. 
         self.position_embedding_table = nn.Embedding(block_size, n_embd)
-        self.sa_head = Head(n_embd) # self attention head
+        self.blocks = nn.Sequential(*[Block(n_embd, n_head=n_head) for _ in range(n_layer)]
+        )
+        self.ln_f = nn.LayerNorm(n_embd)
         # the model needs a way to get from 32 (n_embd) numbers back to 65 scores. 
         # nn.Linear does x @ W + b with W mapping 32 -> 65. 
         self.lm_head = nn.Linear(n_embd, vocab_size)
@@ -150,7 +225,8 @@ class BigramLanguageModel(nn.Module):
         tok_emb = self.token_embedding_table(idx) # (Batch,Time,Channel)
         pos_emb = self.position_embedding_table(torch.arange(T, device=device)) # (T, C)
         x = tok_emb + pos_emb # (B, T, C)
-        x = self.sa_head(x) # apply one head of self-attention. (B,T,C)
+        x = self.blocks(x) # (B, T, C)
+        x = self.ln_f(x) # (B,T,C)
         logits = self.lm_head(x) # (B, T, vocab_size)
 
         if targets is None:
@@ -206,6 +282,11 @@ idx = torch.zeros((1,1), dtype=torch.long)
 optimizer = torch.optim.AdamW(m.parameters(), lr=learning_rate)
 
 for iter in range(max_iters):
+
+    if (iter % eval_interval == 0 or iter == max_iters - 1):
+        losses = estimate_loss()
+        print(f"step {iter}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        print(f"loss at iter={iter}: {loss.item()}")
     xb, yb = get_batch('train')
 
     logits, loss = m(xb, yb)
@@ -214,10 +295,12 @@ for iter in range(max_iters):
     optimizer.step()
 
 
-# print(loss.item())
+
+
+print(loss.item())
 
 context = torch.zeros((1,1), dtype=torch.long, device=device)
-# print(decode(m.generate(context, max_new_tokens=100)[0].tolist()))
+print(decode(m.generate(context, max_new_tokens=100)[0].tolist()))
 
 B,T,C = 4,8,2
 sdfsdf = 1
